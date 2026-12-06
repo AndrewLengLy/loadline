@@ -1,0 +1,74 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Format
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: Vet
+        run: go vet ./...
+      - name: Test (race detector)
+        run: go test -race -coverprofile=coverage.out ./...
+      - name: Coverage
+        run: go tool cover -func=coverage.out | tail -1
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Build static binary and image
+        run: make image VERSION=${{ github.ref_name }}
+      - name: Image runs and has no shell
+        run: |
+          docker run --rm loadline:${{ github.ref_name }} -version
+          ! docker run --rm --entrypoint /bin/sh loadline:${{ github.ref_name }} -c true
+      - name: Load test a live server from the container
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 &
+          sleep 1
+          docker run --rm --network host loadline:${{ github.ref_name }} \
+            -url http://127.0.0.1:8000/ -c 8 -d 5s -max-error-rate 0
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Cross-compile
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/arm64 windows/amd64; do
+            os=${target%/*}; arch=${target#*/}; ext=""
+            [ "$os" = windows ] && ext=".exe"
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=${{ github.ref_name }}" \
+              -o "dist/loadline_${os}_${arch}${ext}" .
+          done
+          (cd dist && sha256sum loadline_* > checksums.txt)
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
